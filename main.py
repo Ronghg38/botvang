@@ -1,72 +1,136 @@
+import io
+import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
+from threading import Lock, Thread
+
+import matplotlib
+matplotlib.use("Agg")  # Bắt buộc để vẽ biểu đồ trên server Linux (Render)
+import matplotlib.pyplot as plt
+import pandas as pd
 import requests
 import yfinance as yf
-import pandas as pd
-import sqlite3
-import io
-import matplotlib
-matplotlib.use('Agg') # Bắt buộc để vẽ biểu đồ trên server Linux (Render)
-import matplotlib.pyplot as plt
-from datetime import datetime, timedelta, timezone
-from threading import Thread
 from flask import Flask
 
 # --- CẤU HÌNH WEB SERVER CHO RENDER ---
 app = Flask(__name__)
 
-@app.route('/')
+
+@app.route("/")
 def home():
     return "Oil & Gold Price Bot (CAUTURONG) is running 24/7!"
 
+
 def run_web():
-    app.run(host='0.0.0.0', port=10000, debug=False, use_reloader=False)
+    app.run(host="0.0.0.0", port=10000, debug=False, use_reloader=False)
+
 
 # --- CẤU HÌNH THÔNG TIN BOT ---
 TELEGRAM_TOKEN = "8234059775:AAHk8kv9ruTGV_qsGbFXC7SgTxfRwWOO1BI"
 TELEGRAM_CHAT_ID = "5931570040"
 
 # 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW
-GOLD_OFFSET = -10.36 
-OIL_WTI_OFFSET = -0.12   
-OIL_BRENT_OFFSET = -0.08 
+GOLD_OFFSET = -10.36
+OIL_WTI_OFFSET = -0.12
+OIL_BRENT_OFFSET = -0.08
 
 # Múi giờ Việt Nam (UTC+7)
 VN_TZ = timezone(timedelta(hours=7))
+DB_PATH = "price_history.db"
+db_lock = Lock()
+
 
 def get_vn_time():
     """Lấy thời gian chuẩn theo giờ Việt Nam"""
     return datetime.now(VN_TZ)
 
+
+def apply_offset(symbol, raw_price):
+    """Áp dụng độ lệch chuẩn theo từng mã tài sản"""
+    val = float(raw_price)
+    if symbol == "GC=F":
+        return val + GOLD_OFFSET
+    if symbol == "CL=F":
+        return val + OIL_WTI_OFFSET
+    if symbol == "BZ=F":
+        return val + OIL_BRENT_OFFSET
+    return val
+
+
 # --- KHỞI TẠO DATABASE SQLITE ---
 def init_db():
     """Khởi tạo bảng lưu lịch sử giá"""
-    try:
-        conn = sqlite3.connect('price_history.db')
-        cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT,
-                symbol TEXT,
-                price REAL
+    with db_lock:
+        try:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT,
+                    symbol TEXT,
+                    price REAL
+                )
+                """
             )
-        ''')
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"Lỗi khởi tạo Database: {e}")
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            print(f"Lỗi khởi tạo Database: {e}")
+
 
 def save_price_to_db(symbol, price):
     """Lưu giá tài sản vào SQLite"""
-    try:
-        conn = sqlite3.connect('price_history.db')
-        cursor = conn.cursor()
-        now_str = get_vn_time().strftime('%Y-%m-%d %H:%M:%S')
-        cursor.execute("INSERT INTO history (timestamp, symbol, price) VALUES (?, ?, ?)", (now_str, symbol, price))
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"Lỗi lưu giá vào DB: {e}")
+    with db_lock:
+        try:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            cursor = conn.cursor()
+            now_str = get_vn_time().strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute(
+                "INSERT INTO history (timestamp, symbol, price) VALUES (?, ?, ?)",
+                (now_str, symbol, float(price)),
+            )
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            print(f"Lỗi lưu giá vào DB: {e}")
+
+
+def get_db_price_near(symbol, target_dt, max_diff_minutes=90):
+    """Tìm giá thực tế đã lưu trong SQLite gần mốc target_dt nhất"""
+    with db_lock:
+        try:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT timestamp, price FROM history WHERE symbol = ? ORDER BY id DESC LIMIT 200",
+                (symbol,),
+            )
+            rows = cursor.fetchall()
+            conn.close()
+        except Exception as e:
+            print(f"Lỗi đọc lịch sử DB cho {symbol}: {e}")
+            return None, None
+
+    best_price = None
+    best_dt = None
+    best_diff = None
+
+    for ts_str, price in rows:
+        try:
+            dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=VN_TZ)
+        except ValueError:
+            continue
+        diff_sec = abs((dt - target_dt).total_seconds())
+        if diff_sec <= max_diff_minutes * 60:
+            if best_diff is None or diff_sec < best_diff:
+                best_diff = diff_sec
+                best_price = float(price)
+                best_dt = dt
+
+    return best_price, best_dt
+
 
 # --- GỬI TIN NHẮN / ẢNH QUA TELEGRAM ---
 def send_telegram_message(message):
@@ -75,7 +139,7 @@ def send_telegram_message(message):
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
-        "parse_mode": "Markdown"
+        "parse_mode": "Markdown",
     }
     try:
         response = requests.post(url, json=payload, timeout=10)
@@ -83,158 +147,198 @@ def send_telegram_message(message):
     except Exception as e:
         print(f"Lỗi gửi tin nhắn Telegram: {e}")
 
+
 def send_telegram_photo(buf, caption):
     """Gửi ảnh biểu đồ tới Telegram"""
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
-    files = {'photo': ('chart.png', buf, 'image/png')}
-    data = {'chat_id': TELEGRAM_CHAT_ID, 'caption': caption, 'parse_mode': 'Markdown'}
+    files = {"photo": ("chart.png", buf, "image/png")}
+    data = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "caption": caption,
+        "parse_mode": "Markdown",
+    }
     try:
         requests.post(url, data=data, files=files, timeout=15)
     except Exception as e:
         print(f"Lỗi gửi ảnh biểu đồ: {e}")
 
+
+def fetch_live_price(symbol):
+    """Lấy giá mới nhất sát thực tế từ fast_info hoặc nến gần nhất (5m/1d)"""
+    ticker = yf.Ticker(symbol)
+
+    # 1. Thử fast_info trước để lấy giá khớp mới nhất
+    try:
+        fi = ticker.fast_info
+        for attr in ("last_price", "regular_market_price", "previous_close"):
+            val = getattr(fi, attr, None)
+            if val is not None and float(val) > 0:
+                return apply_offset(symbol, float(val))
+    except Exception:
+        pass
+
+    # 2. Dự phòng nến 5 phút gần nhất
+    try:
+        df_5m = ticker.history(period="2d", interval="5m")
+        if df_5m is not None and not df_5m.empty:
+            closes = df_5m["Close"].dropna()
+            if not closes.empty:
+                return apply_offset(symbol, float(closes.iloc[-1]))
+    except Exception:
+        pass
+
+    # 3. Dự phòng nến ngày gần nhất
+    try:
+        df_1d = ticker.history(period="5d", interval="1d")
+        if df_1d is not None and not df_1d.empty:
+            closes = df_1d["Close"].dropna()
+            if not closes.empty:
+                return apply_offset(symbol, float(closes.iloc[-1]))
+    except Exception:
+        pass
+
+    return None
+
+
+def calc_pct_change(current_price, past_price):
+    if current_price is None or past_price is None or past_price == 0:
+        return None
+    return round(((current_price - past_price) / past_price) * 100, 2)
+
+
+def format_change_line(pct, label):
+    if pct is None:
+        return f"⚪ `N/A` | {label}\n"
+    icon = "🟢" if pct >= 0 else "🔴"
+    sign = "+" if pct >= 0 else ""
+    return f"{icon} `{sign}{pct}%` | {label}\n"
+
+
 # --- HÀM LẤY DỮ LIỆU VÀ TÍNH TOÁN CHO TỪNG TÀI SẢN ---
 def get_single_asset_report(symbol, title):
-    """Lấy dữ liệu, tính biến động chuẩn TradingView (Trong ngày, 1 giờ, 1 tuần, 1 tháng) và lưu lịch sử"""
+    """Lấy giá thực tế mới nhất, tính biến động từ lịch sử/nến ngày và lưu DB"""
     try:
-        df = yf.download(symbol, period="1mo", interval="1h", progress=False)
-        if df.empty or len(df) < 5:
-            return f"📌 *{title}*: ⚠️ Dữ liệu trống."
-            
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.droplevel(1)
-            
-        df.index = pd.to_datetime(df.index)
-        if df.index.tz is not None:
-            df.index = df.index.tz_convert(VN_TZ)
-        else:
-            df.index = df.index.tz_localize('UTC').tz_convert(VN_TZ)
+        current_price = fetch_live_price(symbol)
+        if current_price is None:
+            return f"📌 *{title}*: ⚠️ Không lấy được giá thực tế lúc này.\n"
 
-        closes = df['Close']
-        current_price = float(closes.iloc[-1])
-        
-        # Áp dụng độ lệch (Offset)
-        if symbol == "GC=F":
-            current_price += GOLD_OFFSET
-        elif symbol == "CL=F":
-            current_price += OIL_WTI_OFFSET
-        elif symbol == "BZ=F":
-            current_price += OIL_BRENT_OFFSET
+        now_vn = get_vn_time()
+
+        # Tìm giá cách đây ~1 giờ trong lịch sử DB trước khi lưu bản ghi mới
+        past_1h_price, past_1h_dt = get_db_price_near(
+            symbol, now_vn - timedelta(hours=1), max_diff_minutes=90
+        )
+        pct_1h = calc_pct_change(current_price, past_1h_price)
+        time_1h_str = (
+            f"lúc {past_1h_dt.strftime('%H:%M %d/%m')}"
+            if past_1h_dt is not None
+            else "chưa có dữ liệu 1h trước đó"
+        )
+
+        # Lấy biến động theo phiên ngày gần nhất từ nến 1d của yfinance
+        pct_day = None
+        try:
+            df_1d = yf.Ticker(symbol).history(period="5d", interval="1d")
+            if df_1d is not None and not df_1d.empty:
+                df_1d = df_1d.dropna(subset=["Close"])
+                if not df_1d.empty:
+                    last_row = df_1d.iloc[-1]
+                    ref_price = (
+                        float(last_row["Open"])
+                        if "Open" in last_row and pd.notna(last_row["Open"]) and float(last_row["Open"]) > 0
+                        else (float(df_1d["Close"].iloc[-2]) if len(df_1d) >= 2 else None)
+                    )
+                    if ref_price is not None:
+                        pct_day = calc_pct_change(current_price, apply_offset(symbol, ref_price))
+        except Exception:
+            pct_day = None
 
         # Lưu giá hiện tại vào database lịch sử
         save_price_to_db(symbol, current_price)
 
-        now_vn = get_vn_time()
-        today_date = now_vn.date()
-        
-        # Mốc mở cửa chính thức trong ngày: 05:00 sáng VN (giống TradingView)
-        morning_5am_today = datetime(today_date.year, today_date.month, today_date.day, 5, 0, 0, tzinfo=VN_TZ)
-        if now_vn < morning_5am_today:
-            morning_5am_today = morning_5am_today - timedelta(days=1)
-
-        # 1. Tính biến động TRONG NGÀY (so với mốc 05:00 sáng)
-        df_today_session = df[df.index >= morning_5am_today]
-        if not df_today_session.empty:
-            open_price_today = float(df_today_session['Open'].iloc[0])
-            if symbol == "GC=F":
-                open_price_today += GOLD_OFFSET
-            elif symbol == "CL=F":
-                open_price_today += OIL_WTI_OFFSET
-            elif symbol == "BZ=F":
-                open_price_today += OIL_BRENT_OFFSET
-            pct_day = round(((current_price - open_price_today) / open_price_today) * 100, 2)
-        else:
-            pct_day = 0.0
-
-        # Hàm tính biến động theo mốc thời gian cách hiện tại (số giờ) cho 1h, 1 tuần, 1 tháng
-        def get_past_change(hours_ago):
-            target_time = now_vn - timedelta(hours=hours_ago)
-            idx = df.index.get_indexer([target_time], method='nearest')[0]
-            past_price = float(closes.iloc[idx])
-            
-            if symbol == "GC=F":
-                past_price += GOLD_OFFSET
-            elif symbol == "CL=F":
-                past_price += OIL_WTI_OFFSET
-            elif symbol == "BZ=F":
-                past_price += OIL_BRENT_OFFSET
-                
-            pct = ((current_price - past_price) / past_price) * 100
-            past_time_str = df.index[idx].strftime('%H:%M %d/%m')
-            return round(pct, 2), past_time_str
-
-        pct_1h, time_1h = get_past_change(1)
-        pct_1wk, _ = get_past_change(168) # 7 ngày * 24h
-        pct_1mo, _ = get_past_change(720) # 30 ngày * 24h
-
-        def format_line(val, label):
-            icon = "🟢" if val >= 0 else "🔴"
-            sign = "+" if val >= 0 else ""
-            return f"{icon} `{sign}{val}%` | {label}\n"
-
         icon_title = "🟡" if "VÀNG" in title else "🛢️"
-        
+
         msg = f"{icon_title} *{title}*\n"
         msg += f"💵 Giá hiện tại: **{current_price:.2f}$**\n"
-        msg += f"───────────────────\n"
-        msg += f"📊 Thống kê biến động:\n"
-        msg += format_line(pct_1h, f"1 giờ qua (lúc {time_1h})")
-        msg += format_line(pct_day, "Trong ngày (từ 05:00 sáng)")
-        msg += format_line(pct_1wk, "1 tuần qua")
-        msg += format_line(pct_1mo, "1 tháng qua")
-        msg += f"───────────────────\n"
-        
+        msg += "───────────────────\n"
+        msg += "📊 Thống kê biến động:\n"
+        msg += format_change_line(pct_1h, f"1 giờ qua ({time_1h_str})")
+        msg += format_change_line(pct_day, "Biến động phiên hiện tại")
+        msg += "───────────────────\n"
+
         return msg
 
     except Exception as e:
         print(f"Lỗi lấy dữ liệu {title}: {e}")
-        return f"📌 *{title}*: ⚠️ Không thể lấy dữ liệu lúc này.\n"
+        return f"📌 *{title}*: ⚠️ Lỗi xử lý dữ liệu.\n"
+
 
 # Các hàm báo cáo nhóm tài sản
 def get_oil_report():
     wti_msg = get_single_asset_report("CL=F", "DẦU THÔ WTI (USOIL)")
     brent_msg = get_single_asset_report("BZ=F", "DẦU THÔ BRENT (UKOIL)")
-    time_str = get_vn_time().strftime('%H:%M - %d/%m/%Y')
-    return f"{wti_msg}\n═══════════════════\n{brent_msg}\n═══════════════════\n⏰ Cập nhật lúc: `{time_str}`"
+    time_str = get_vn_time().strftime("%H:%M - %d/%m/%Y")
+    return (
+        f"{wti_msg}\n═══════════════════\n{brent_msg}\n"
+        f"═══════════════════\n⏰ Cập nhật lúc: `{time_str}`"
+    )
+
 
 def get_gold_report():
     gold_msg = get_single_asset_report("GC=F", "VÀNG THẾ GIỚI (GOLD)")
-    time_str = get_vn_time().strftime('%H:%M - %d/%m/%Y')
+    time_str = get_vn_time().strftime("%H:%M - %d/%m/%Y")
     return f"{gold_msg}\n═══════════════════\n⏰ Cập nhật lúc: `{time_str}`"
+
 
 def get_all_market_report():
     """Báo cáo gộp chung cả Dầu và Vàng"""
     wti_msg = get_single_asset_report("CL=F", "DẦU THÔ WTI (USOIL)")
     gold_msg = get_single_asset_report("GC=F", "VÀNG THẾ GIỚI (GOLD)")
-    time_str = get_vn_time().strftime('%H:%M - %d/%m/%Y')
-    return f"⚡ *BẢN TIN THỊ TRƯỜNG TỔNG HỢP*\n\n{wti_msg}\n═══════════════════\n{gold_msg}\n═══════════════════\n⏰ Cập nhật lúc: `{time_str}`"
+    time_str = get_vn_time().strftime("%H:%M - %d/%m/%Y")
+    return (
+        f"⚡ *BẢN TIN THỊ TRƯỜNG TỔNG HỢP*\n\n{wti_msg}\n"
+        f"═══════════════════\n{gold_msg}\n"
+        f"═══════════════════\n⏰ Cập nhật lúc: `{time_str}`"
+    )
+
 
 # --- HÀM VẼ BIỂU ĐỒ XU HƯỚNG TỪ DATABASE ---
 def generate_and_send_chart(symbol, title):
     """Vẽ biểu đồ xu hướng giá từ dữ liệu SQLite đã lưu"""
     try:
-        conn = sqlite3.connect('price_history.db')
-        query = f"SELECT timestamp, price FROM history WHERE symbol = '{symbol}' ORDER BY timestamp DESC LIMIT 72"
-        df_db = pd.read_sql(query, conn)
-        conn.close()
+        with db_lock:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            df_db = pd.read_sql_query(
+                "SELECT timestamp, price FROM history WHERE symbol = ? ORDER BY id DESC LIMIT 72",
+                conn,
+                params=(symbol,),
+            )
+            conn.close()
 
         if df_db.empty or len(df_db) < 3:
             send_telegram_message(f"⚠️ Chưa đủ dữ liệu lịch sử để vẽ biểu đồ cho *{title}*.")
             return
 
-        df_db = df_db.sort_values('timestamp')
-        
+        df_db = df_db.iloc[::-1].copy()
+
         plt.figure(figsize=(10, 5))
-        plt.plot(pd.to_datetime(df_db['timestamp']), df_db['price'], marker='o', color='tab:blue', linewidth=2, markersize=4)
-        plt.title(f"Biểu đồ biến động {title} (Lịch sử Bot)", fontsize=14, fontweight='bold')
+        plt.plot(
+            pd.to_datetime(df_db["timestamp"]),
+            df_db["price"],
+            marker="o",
+            color="tab:blue",
+            linewidth=2,
+            markersize=4,
+        )
+        plt.title(f"Biểu đồ biến động {title} (Lịch sử Bot)", fontsize=14, fontweight="bold")
         plt.xlabel("Thời gian (VN)", fontsize=10)
         plt.ylabel("Giá ($)", fontsize=10)
-        plt.grid(True, linestyle='--', alpha=0.6)
+        plt.grid(True, linestyle="--", alpha=0.6)
         plt.xticks(rotation=25)
         plt.tight_layout()
 
         buf = io.BytesIO()
-        plt.savefig(buf, format='png', dpi=150)
+        plt.savefig(buf, format="png", dpi=150)
         buf.seek(0)
         plt.close()
 
@@ -243,6 +347,7 @@ def generate_and_send_chart(symbol, title):
     except Exception as e:
         print(f"Lỗi vẽ biểu đồ: {e}")
         send_telegram_message(f"⚠️ Lỗi khi vẽ biểu đồ {title}.")
+
 
 # --- LẮNG NGHE LỆNH TỪ TELEGRAM ---
 def check_telegram_commands():
@@ -253,18 +358,18 @@ def check_telegram_commands():
             params = {"offset": last_update_id + 1, "timeout": 30}
             response = requests.get(url, params=params, timeout=35)
             data = response.json()
-            
+
             if data.get("ok") and data.get("result"):
                 for update in data["result"]:
                     last_update_id = update["update_id"]
-                    message = update.get("message", {})
-                    text = message.get("text", "").strip().lower()
-                    
+                    message = update.get("message") or {}
+                    text = (message.get("text") or "").strip().lower()
+
                     if text in ["xem", "dau", "dầu"]:
                         print("Nhận lệnh Dầu. Đang gửi...")
                         report_msg = get_oil_report()
                         send_telegram_message("⚡ *BẢN TIN DẦU THÔ*\n\n" + report_msg)
-                            
+
                     elif text in ["vang", "gold", "vàng", "vàn"]:
                         print("Nhận lệnh Vàng. Đang gửi...")
                         report_msg = get_gold_report()
@@ -282,7 +387,7 @@ def check_telegram_commands():
                     elif text in ["bieudo vang", "biểu đồ vàng", "chart vang"]:
                         print("Gửi biểu đồ Vàng...")
                         generate_and_send_chart("GC=F", "VÀNG THẾ GIỚI (GOLD)")
-                            
+
                     elif text in ["/start", "/help", "help", "giúp"]:
                         help_msg = (
                             "🤖 *HƯỚNG DẪN SỬ DỤNG BOT CAUTURONG*\n\n"
@@ -294,17 +399,20 @@ def check_telegram_commands():
                             "⏱️ *Bot tự động gửi bản tin hằng giờ (Thứ 2 đến Thứ 6).*_"
                         )
                         send_telegram_message(help_msg)
-                            
+
         except Exception as e:
             print(f"Lỗi đọc lệnh Telegram: {e}")
             time.sleep(5)
 
+
 # --- VÒNG LẶP CHẠY BOT ĐỊNH KỲ ---
 def run_bot():
-    init_db() 
+    init_db()
     print("🚀 Bot (CAUTURONG) đang chạy...")
-    init_time = get_vn_time().strftime('%Y-%m-%d %H:%M:%S')
-    send_telegram_message(f"🚀 *Bot Báo Giá (CAUTURONG)* đã khởi động thành công lúc `{init_time}`!")
+    init_time = get_vn_time().strftime("%Y-%m-%d %H:%M:%S")
+    send_telegram_message(
+        f"🚀 *Bot Báo Giá (CAUTURONG)* đã khởi động thành công lúc `{init_time}`!"
+    )
 
     cmd_thread = Thread(target=check_telegram_commands)
     cmd_thread.daemon = True
@@ -315,20 +423,20 @@ def run_bot():
     while True:
         try:
             now_vn = get_vn_time()
-            weekday = now_vn.weekday() # 0-4 (Thứ 2 đến Thứ 6), 5-6 (Cuối tuần)
+            weekday = now_vn.weekday()  # 0-4 (Thứ 2 đến Thứ 6), 5-6 (Cuối tuần)
             current_hour = now_vn.hour
             current_minute = now_vn.minute
             current_date = now_vn.date()
-            
+
             if weekday >= 5:
-                print(f"Hôm nay là cuối tuần. Bot tạm nghỉ thông báo tự động.")
+                print("Hôm nay là cuối tuần. Bot tạm nghỉ thông báo tự động.")
                 time.sleep(300)
                 continue
 
             is_after_start = (current_hour > 5) or (current_hour == 5 and current_minute >= 0)
             is_before_end = (current_hour < 21) or (current_hour == 21 and current_minute <= 0)
             is_allowed_time = is_after_start and is_before_end
-            
+
             if is_allowed_time:
                 if 0 <= current_minute <= 5:
                     slot_name = f"{current_date}-{current_hour}"
@@ -344,14 +452,15 @@ def run_bot():
                 print(f"Ngoài giờ thông báo ({current_hour}:{current_minute:02d}). Bot đang nghỉ.")
 
             time.sleep(30)
-            
+
         except Exception as e:
             print(f"Lỗi vòng lặp báo cáo giá: {e}")
             time.sleep(60)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     t = Thread(target=run_bot)
     t.daemon = True
     t.start()
-    
+
     run_web()
