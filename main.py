@@ -163,95 +163,114 @@ def send_telegram_photo(buf, caption):
         print(f"Lỗi gửi ảnh biểu đồ: {e}")
 
 
-def fetch_live_price(symbol):
-    """Lấy giá mới nhất sát thực tế từ fast_info hoặc nến gần nhất (5m/1d)"""
+def _normalize_df(df):
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.droplevel(1)
+    df = df.dropna(subset=["Close"]).copy()
+    if df.empty:
+        return df
+    df.index = pd.to_datetime(df.index)
+    if df.index.tz is not None:
+        df.index = df.index.tz_convert(VN_TZ)
+    else:
+        df.index = df.index.tz_localize("UTC").tz_convert(VN_TZ)
+    return df
+
+
+def fetch_live_price(symbol, df_1h=None):
+    """Lấy giá mới nhất sát thực tế từ fast_info, nến 5m hoặc nến 1h"""
     ticker = yf.Ticker(symbol)
 
-    # 1. Thử fast_info trước để lấy giá khớp mới nhất
     try:
         fi = ticker.fast_info
-        for attr in ("last_price", "regular_market_price", "previous_close"):
+        for attr in ("last_price", "regular_market_price"):
             val = getattr(fi, attr, None)
             if val is not None and float(val) > 0:
                 return apply_offset(symbol, float(val))
     except Exception:
         pass
 
-    # 2. Dự phòng nến 5 phút gần nhất
     try:
-        df_5m = ticker.history(period="2d", interval="5m")
-        if df_5m is not None and not df_5m.empty:
-            closes = df_5m["Close"].dropna()
-            if not closes.empty:
-                return apply_offset(symbol, float(closes.iloc[-1]))
+        df_5m = _normalize_df(ticker.history(period="2d", interval="5m"))
+        if not df_5m.empty:
+            return apply_offset(symbol, float(df_5m["Close"].iloc[-1]))
     except Exception:
         pass
 
-    # 3. Dự phòng nến ngày gần nhất
-    try:
-        df_1d = ticker.history(period="5d", interval="1d")
-        if df_1d is not None and not df_1d.empty:
-            closes = df_1d["Close"].dropna()
-            if not closes.empty:
-                return apply_offset(symbol, float(closes.iloc[-1]))
-    except Exception:
-        pass
+    if df_1h is not None and not df_1h.empty:
+        return apply_offset(symbol, float(df_1h["Close"].iloc[-1]))
 
     return None
 
 
 def calc_pct_change(current_price, past_price):
     if current_price is None or past_price is None or past_price == 0:
-        return None
+        return 0.0
     return round(((current_price - past_price) / past_price) * 100, 2)
 
 
-def format_change_line(pct, label):
-    if pct is None:
-        return f"⚪ `N/A` | {label}\n"
-    icon = "🟢" if pct >= 0 else "🔴"
-    sign = "+" if pct >= 0 else ""
-    return f"{icon} `{sign}{pct}%` | {label}\n"
+def format_line(val, label):
+    icon = "🟢" if val >= 0 else "🔴"
+    sign = "+" if val >= 0 else ""
+    return f"{icon} `{sign}{val}%` | {label}\n"
 
 
 # --- HÀM LẤY DỮ LIỆU VÀ TÍNH TOÁN CHO TỪNG TÀI SẢN ---
 def get_single_asset_report(symbol, title):
-    """Lấy giá thực tế mới nhất, tính biến động từ lịch sử/nến ngày và lưu DB"""
+    """Lấy giá thực tế, tính 4 mốc biến động đúng mẫu ảnh và lưu lịch sử"""
     try:
-        current_price = fetch_live_price(symbol)
+        df_1h = _normalize_df(yf.download(symbol, period="1mo", interval="1h", progress=False))
+        current_price = fetch_live_price(symbol, df_1h)
         if current_price is None:
-            return f"📌 *{title}*: ⚠️ Không lấy được giá thực tế lúc này.\n"
+            return f"📌 *{title}*: ⚠️ Không thể lấy dữ liệu lúc này.\n"
 
         now_vn = get_vn_time()
+        today_date = now_vn.date()
 
-        # Tìm giá cách đây ~1 giờ trong lịch sử DB trước khi lưu bản ghi mới
-        past_1h_price, past_1h_dt = get_db_price_near(
+        # 1. Biến động 1 giờ qua (ưu tiên lịch sử DB của bot, dự phòng nến 1h)
+        past_1h_db, past_1h_dt = get_db_price_near(
             symbol, now_vn - timedelta(hours=1), max_diff_minutes=90
         )
-        pct_1h = calc_pct_change(current_price, past_1h_price)
-        time_1h_str = (
-            f"lúc {past_1h_dt.strftime('%H:%M %d/%m')}"
-            if past_1h_dt is not None
-            else "chưa có dữ liệu 1h trước đó"
-        )
+        if past_1h_db is not None and past_1h_dt is not None:
+            pct_1h = calc_pct_change(current_price, past_1h_db)
+            time_1h = past_1h_dt.strftime("%H:%M %d/%m")
+        elif not df_1h.empty:
+            target_1h = now_vn - timedelta(hours=1)
+            idx_1h = int(abs(df_1h.index - target_1h).argmin())
+            past_1h_price = apply_offset(symbol, float(df_1h["Close"].iloc[idx_1h]))
+            pct_1h = calc_pct_change(current_price, past_1h_price)
+            time_1h = df_1h.index[idx_1h].strftime("%H:%M %d/%m")
+        else:
+            pct_1h = 0.0
+            time_1h = now_vn.strftime("%H:%M %d/%m")
 
-        # Lấy biến động theo phiên ngày gần nhất từ nến 1d của yfinance
-        pct_day = None
-        try:
-            df_1d = yf.Ticker(symbol).history(period="5d", interval="1d")
-            if df_1d is not None and not df_1d.empty:
-                df_1d = df_1d.dropna(subset=["Close"])
-                if not df_1d.empty:
-                    last_row = df_1d.iloc[-1]
-                    ref_price = (
-                        float(last_row["Open"])
-                        if "Open" in last_row and pd.notna(last_row["Open"]) and float(last_row["Open"]) > 0
-                        else (float(df_1d["Close"].iloc[-2]) if len(df_1d) >= 2 else None)
-                    )
-                    if ref_price is not None:
-                        pct_day = calc_pct_change(current_price, apply_offset(symbol, ref_price))
-        except Exception:
-            pct_day = None
+        # 2. Biến động TRONG NGÀY (từ mốc 05:00 sáng VN)
+        morning_5am_today = datetime(
+            today_date.year, today_date.month, today_date.day, 5, 0, 0, tzinfo=VN_TZ
+        )
+        if now_vn < morning_5am_today:
+            morning_5am_today = morning_5am_today - timedelta(days=1)
+
+        pct_day = 0.0
+        if not df_1h.empty:
+            df_today_session = df_1h[df_1h.index >= morning_5am_today]
+            if not df_today_session.empty:
+                open_price_today = apply_offset(symbol, float(df_today_session["Open"].iloc[0]))
+                pct_day = calc_pct_change(current_price, open_price_today)
+
+        # 3. Biến động 1 tuần và 1 tháng trên khung 1h
+        def get_past_change(hours_ago):
+            if df_1h.empty:
+                return 0.0
+            target_time = now_vn - timedelta(hours=hours_ago)
+            idx = int(abs(df_1h.index - target_time).argmin())
+            past_price = apply_offset(symbol, float(df_1h["Close"].iloc[idx]))
+            return calc_pct_change(current_price, past_price)
+
+        pct_1wk = get_past_change(168)  # 7 ngày * 24h
+        pct_1mo = get_past_change(720)  # 30 ngày * 24h
 
         # Lưu giá hiện tại vào database lịch sử
         save_price_to_db(symbol, current_price)
@@ -262,15 +281,17 @@ def get_single_asset_report(symbol, title):
         msg += f"💵 Giá hiện tại: **{current_price:.2f}$**\n"
         msg += "───────────────────\n"
         msg += "📊 Thống kê biến động:\n"
-        msg += format_change_line(pct_1h, f"1 giờ qua ({time_1h_str})")
-        msg += format_change_line(pct_day, "Biến động phiên hiện tại")
+        msg += format_line(pct_1h, f"1 giờ qua (lúc {time_1h})")
+        msg += format_line(pct_day, "Trong ngày (từ 05:00 sáng)")
+        msg += format_line(pct_1wk, "1 tuần qua")
+        msg += format_line(pct_1mo, "1 tháng qua")
         msg += "───────────────────\n"
 
         return msg
 
     except Exception as e:
         print(f"Lỗi lấy dữ liệu {title}: {e}")
-        return f"📌 *{title}*: ⚠️ Lỗi xử lý dữ liệu.\n"
+        return f"📌 *{title}*: ⚠️ Không thể lấy dữ liệu lúc này.\n"
 
 
 # Các hàm báo cáo nhóm tài sản
