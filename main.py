@@ -29,10 +29,10 @@ def run_web():
 TELEGRAM_TOKEN = "8234059775:AAHk8kv9ruTGV_qsGbFXC7SgTxfRwWOO1BI"
 TELEGRAM_CHAT_ID = "5931570040"
 
-# 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW
+# 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW (chỉnh theo thực tế USOIL / UKOIL / GOLD)
 GOLD_OFFSET = -10.36
-OIL_WTI_OFFSET = -0.12
-OIL_BRENT_OFFSET = -0.08
+OIL_WTI_OFFSET = 0.36
+OIL_BRENT_OFFSET = 0.02
 
 # Múi giờ Việt Nam (UTC+7)
 VN_TZ = timezone(timedelta(hours=7))
@@ -97,7 +97,7 @@ def save_price_to_db(symbol, price):
             print(f"Lỗi lưu giá vào DB: {e}")
 
 
-def get_db_price_near(symbol, target_dt, max_diff_minutes=90):
+def get_db_price_near(symbol, target_dt, max_diff_minutes=75):
     """Tìm giá thực tế đã lưu trong SQLite gần mốc target_dt nhất"""
     with db_lock:
         try:
@@ -212,14 +212,21 @@ def calc_pct_change(current_price, past_price):
 
 
 def format_line(val, label):
-    icon = "🟢" if val >= 0 else "🔴"
-    sign = "+" if val >= 0 else ""
+    if val > 0:
+        icon = "📈"
+        sign = "+"
+    elif val < 0:
+        icon = "📉"
+        sign = ""
+    else:
+        icon = "➖"
+        sign = ""
     return f"{icon} `{sign}{val}%` | {label}\n"
 
 
 # --- HÀM LẤY DỮ LIỆU VÀ TÍNH TOÁN CHO TỪNG TÀI SẢN ---
 def get_single_asset_report(symbol, title):
-    """Lấy giá thực tế, tính 4 mốc biến động đúng mẫu ảnh và lưu lịch sử"""
+    """Lấy giá thực tế, tính 4 mốc biến động và lưu lịch sử"""
     try:
         df_1h = _normalize_df(yf.download(symbol, period="1mo", interval="1h", progress=False))
         current_price = fetch_live_price(symbol, df_1h)
@@ -229,22 +236,28 @@ def get_single_asset_report(symbol, title):
         now_vn = get_vn_time()
         today_date = now_vn.date()
 
-        # 1. Biến động 1 giờ qua (ưu tiên lịch sử DB của bot, dự phòng nến 1h)
+        # 1. Biến động 1 giờ qua (chỉ lấy trong phạm vi 75 phút quanh mốc -1h)
         past_1h_db, past_1h_dt = get_db_price_near(
-            symbol, now_vn - timedelta(hours=1), max_diff_minutes=90
+            symbol, now_vn - timedelta(hours=1), max_diff_minutes=75
         )
         if past_1h_db is not None and past_1h_dt is not None:
             pct_1h = calc_pct_change(current_price, past_1h_db)
-            time_1h = past_1h_dt.strftime("%H:%M %d/%m")
+            time_1h_label = f"lúc {past_1h_dt.strftime('%H:%M %d/%m')}"
         elif not df_1h.empty:
             target_1h = now_vn - timedelta(hours=1)
-            idx_1h = int(abs(df_1h.index - target_1h).argmin())
-            past_1h_price = apply_offset(symbol, float(df_1h["Close"].iloc[idx_1h]))
-            pct_1h = calc_pct_change(current_price, past_1h_price)
-            time_1h = df_1h.index[idx_1h].strftime("%H:%M %d/%m")
+            diffs_1h = abs(df_1h.index - target_1h)
+            idx_1h = int(diffs_1h.argmin())
+            nearest_dt = df_1h.index[idx_1h]
+            if abs((nearest_dt - target_1h).total_seconds()) <= 75 * 60:
+                past_1h_price = apply_offset(symbol, float(df_1h["Close"].iloc[idx_1h]))
+                pct_1h = calc_pct_change(current_price, past_1h_price)
+                time_1h_label = f"lúc {nearest_dt.strftime('%H:%M %d/%m')}"
+            else:
+                pct_1h = 0.0
+                time_1h_label = "chưa có dữ liệu 1h gần đây"
         else:
             pct_1h = 0.0
-            time_1h = now_vn.strftime("%H:%M %d/%m")
+            time_1h_label = "chưa có dữ liệu 1h gần đây"
 
         # 2. Biến động TRONG NGÀY (từ mốc 05:00 sáng VN)
         morning_5am_today = datetime(
@@ -281,7 +294,7 @@ def get_single_asset_report(symbol, title):
         msg += f"💵 Giá hiện tại: **{current_price:.2f}$**\n"
         msg += "───────────────────\n"
         msg += "📊 Thống kê biến động:\n"
-        msg += format_line(pct_1h, f"1 giờ qua (lúc {time_1h})")
+        msg += format_line(pct_1h, f"1 giờ qua ({time_1h_label})")
         msg += format_line(pct_day, "Trong ngày (từ 05:00 sáng)")
         msg += format_line(pct_1wk, "1 tuần qua")
         msg += format_line(pct_1mo, "1 tháng qua")
