@@ -29,10 +29,13 @@ def run_web():
 TELEGRAM_TOKEN = "8234059775:AAHk8kv9ruTGV_qsGbFXC7SgTxfRwWOO1BI"
 TELEGRAM_CHAT_ID = "5931570040"
 
-# 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW (chỉnh theo thực tế USOIL / UKOIL / GOLD)
-GOLD_OFFSET = -14.59
+# 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW (đã căn theo ảnh đối chiếu)
+GOLD_OFFSET = -14.95
 OIL_WTI_OFFSET = 0.24
 OIL_BRENT_OFFSET = -0.06
+
+# Chu kỳ tự động gửi thông báo giá vàng (mỗi 2 giờ = 7200 giây)
+GOLD_INTERVAL_SECONDS = 7200
 
 # Múi giờ Việt Nam (UTC+7)
 VN_TZ = timezone(timedelta(hours=7))
@@ -430,13 +433,31 @@ def check_telegram_commands():
                             "• `chung`: Xem bảng tổng hợp cả Dầu và Vàng\n"
                             "• `bieudo dau`: Nhận ảnh biểu đồ xu hướng Dầu\n"
                             "• `bieudo vang`: Nhận ảnh biểu đồ xu hướng Vàng\n\n"
-                            "⏱️ *Bot tự động gửi bản tin hằng giờ (Thứ 2 đến Thứ 6).*_"
+                            "⏱️ *Bot tự động gửi bản tin Dầu hằng giờ (05:00 - 21:00, Thứ 2 - Thứ 6) và gửi giá Vàng mỗi 2 giờ.*"
                         )
                         send_telegram_message(help_msg)
 
         except Exception as e:
             print(f"Lỗi đọc lệnh Telegram: {e}")
             time.sleep(5)
+
+
+# --- LUỒNG GỬI GIÁ VÀNG TỰ ĐỘNG MỖI 2 GIỜ ---
+def run_gold_2h_loop():
+    """Cứ 2 giờ (7200 giây) gửi 1 tin thông báo giá vàng"""
+    while True:
+        time.sleep(GOLD_INTERVAL_SECONDS)
+        try:
+            now_vn = get_vn_time()
+            # Thị trường vàng nghỉ giao dịch cuối tuần
+            if now_vn.weekday() >= 5:
+                print("Cuối tuần, tạm bỏ qua bản tin tự động giá vàng 2h.")
+                continue
+            print(f"Đang gửi thông báo giá vàng định kỳ 2h lúc {now_vn.strftime('%H:%M')}...")
+            gold_msg = "🟡 *BẢN TIN GIÁ VÀNG TỰ ĐỘNG (2H)*\n\n" + get_gold_report()
+            send_telegram_message(gold_msg)
+        except Exception as e:
+            print(f"Lỗi luồng gửi giá vàng 2h: {e}")
 
 
 # --- VÒNG LẶP CHẠY BOT ĐỊNH KỲ ---
@@ -451,6 +472,10 @@ def run_bot():
     cmd_thread = Thread(target=check_telegram_commands)
     cmd_thread.daemon = True
     cmd_thread.start()
+
+    gold_thread = Thread(target=run_gold_2h_loop)
+    gold_thread.daemon = True
+    gold_thread.start()
 
     last_sent_slot = ""
 
