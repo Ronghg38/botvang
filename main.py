@@ -34,8 +34,8 @@ GOLD_OFFSET = -14.95
 OIL_WTI_OFFSET = 0.24
 OIL_BRENT_OFFSET = -0.06
 
-# Chu kỳ tự động gửi thông báo giá vàng (mỗi 2 giờ = 7200 giây)
-GOLD_INTERVAL_SECONDS = 7200
+# Lịch gửi thông báo giá Vàng: bắt đầu 05:00, cách 2 giờ 1 lần (Thứ 2 - Thứ 6)
+GOLD_HOURS = [5, 7, 9, 11, 13, 15, 17, 19, 21]
 
 # Múi giờ Việt Nam (UTC+7)
 VN_TZ = timezone(timedelta(hours=7))
@@ -433,31 +433,13 @@ def check_telegram_commands():
                             "• `chung`: Xem bảng tổng hợp cả Dầu và Vàng\n"
                             "• `bieudo dau`: Nhận ảnh biểu đồ xu hướng Dầu\n"
                             "• `bieudo vang`: Nhận ảnh biểu đồ xu hướng Vàng\n\n"
-                            "⏱️ *Bot tự động gửi bản tin Dầu hằng giờ (05:00 - 21:00, Thứ 2 - Thứ 6) và gửi giá Vàng mỗi 2 giờ.*"
+                            "⏱️ *Bot gửi Dầu hằng giờ (05:00 - 21:00) và gửi Vàng từ 05:00, cách 2 giờ 1 lần (Thứ 2 - Thứ 6).*"
                         )
                         send_telegram_message(help_msg)
 
         except Exception as e:
             print(f"Lỗi đọc lệnh Telegram: {e}")
             time.sleep(5)
-
-
-# --- LUỒNG GỬI GIÁ VÀNG TỰ ĐỘNG MỖI 2 GIỜ ---
-def run_gold_2h_loop():
-    """Cứ 2 giờ (7200 giây) gửi 1 tin thông báo giá vàng"""
-    while True:
-        time.sleep(GOLD_INTERVAL_SECONDS)
-        try:
-            now_vn = get_vn_time()
-            # Thị trường vàng nghỉ giao dịch cuối tuần
-            if now_vn.weekday() >= 5:
-                print("Cuối tuần, tạm bỏ qua bản tin tự động giá vàng 2h.")
-                continue
-            print(f"Đang gửi thông báo giá vàng định kỳ 2h lúc {now_vn.strftime('%H:%M')}...")
-            gold_msg = "🟡 *BẢN TIN GIÁ VÀNG TỰ ĐỘNG (2H)*\n\n" + get_gold_report()
-            send_telegram_message(gold_msg)
-        except Exception as e:
-            print(f"Lỗi luồng gửi giá vàng 2h: {e}")
 
 
 # --- VÒNG LẶP CHẠY BOT ĐỊNH KỲ ---
@@ -473,11 +455,8 @@ def run_bot():
     cmd_thread.daemon = True
     cmd_thread.start()
 
-    gold_thread = Thread(target=run_gold_2h_loop)
-    gold_thread.daemon = True
-    gold_thread.start()
-
-    last_sent_slot = ""
+    last_oil_slot = ""
+    last_gold_slot = ""
 
     while True:
         try:
@@ -485,7 +464,7 @@ def run_bot():
             weekday = now_vn.weekday()  # 0-4 (Thứ 2 đến Thứ 6), 5-6 (Cuối tuần)
             current_hour = now_vn.hour
             current_minute = now_vn.minute
-            current_date = now_vn.date()
+            current_date_str = now_vn.strftime("%Y-%m-%d")
 
             if weekday >= 5:
                 print("Hôm nay là cuối tuần. Bot tạm nghỉ thông báo tự động.")
@@ -496,18 +475,24 @@ def run_bot():
             is_before_end = (current_hour < 21) or (current_hour == 21 and current_minute <= 0)
             is_allowed_time = is_after_start and is_before_end
 
-            if is_allowed_time:
-                if 0 <= current_minute <= 5:
-                    slot_name = f"{current_date}-{current_hour}"
-                else:
-                    slot_name = None
-
-                if slot_name and last_sent_slot != slot_name:
-                    print(f"Đang gửi báo cáo định kỳ lúc {current_hour}:{current_minute:02d}...")
+            if is_allowed_time and 0 <= current_minute <= 5:
+                # 1. Lịch Dầu: mỗi 1 giờ (05:00 - 21:00)
+                oil_slot = f"{current_date_str}-oil-{current_hour}"
+                if last_oil_slot != oil_slot:
+                    print(f"Đang gửi báo cáo Dầu định kỳ lúc {current_hour}:{current_minute:02d}...")
                     report_msg = get_oil_report()
                     send_telegram_message(report_msg)
-                    last_sent_slot = slot_name
-            else:
+                    last_oil_slot = oil_slot
+
+                # 2. Lịch Vàng: bắt đầu 05:00 và cách 2 giờ gửi 1 lần (05:00, 07:00, 09:00...)
+                if current_hour in GOLD_HOURS:
+                    gold_slot = f"{current_date_str}-gold-{current_hour}"
+                    if last_gold_slot != gold_slot:
+                        print(f"Đang gửi báo cáo Vàng định kỳ 2h lúc {current_hour}:{current_minute:02d}...")
+                        gold_msg = "🟡 *BẢN TIN GIÁ VÀNG TỰ ĐỘNG (2H)*\n\n" + get_gold_report()
+                        send_telegram_message(gold_msg)
+                        last_gold_slot = gold_slot
+            elif not is_allowed_time:
                 print(f"Ngoài giờ thông báo ({current_hour}:{current_minute:02d}). Bot đang nghỉ.")
 
             time.sleep(30)
