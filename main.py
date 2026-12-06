@@ -31,7 +31,7 @@ TELEGRAM_CHAT_ID = "5931570040"
 
 # 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW (đã căn theo ảnh đối chiếu 03/12/2026)
 GOLD_OFFSET = -29.53
-OIL_WTI_OFFSET = -0.06
+OIL_WTI_OFFSET = -0.07
 OIL_BRENT_OFFSET = 2.76
 
 # Lịch gửi thông báo giá Vàng: bắt đầu 05:00, cách 2 giờ 1 lần (Thứ 2 - Thứ 6)
