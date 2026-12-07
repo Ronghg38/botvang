@@ -29,10 +29,10 @@ def run_web():
 TELEGRAM_TOKEN = "8234059775:AAHk8kv9ruTGV_qsGbFXC7SgTxfRwWOO1BI"
 TELEGRAM_CHAT_ID = "5931570040"
 
-# 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW (đã căn theo ảnh đối chiếu 03/12/2026)
+# 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW (cập nhật dầu theo đối chiếu 08:00 07/12/2026)
 GOLD_OFFSET = -29.53
-OIL_WTI_OFFSET = -0.07
-OIL_BRENT_OFFSET = 2.76
+OIL_WTI_OFFSET = 0.33
+OIL_BRENT_OFFSET = 0.38
 
 # Lịch gửi thông báo giá Vàng: bắt đầu 05:00, cách 2 giờ 1 lần (Thứ 2 - Thứ 6)
 GOLD_HOURS = [5, 7, 9, 11, 13, 15, 17, 19, 21]
