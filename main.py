@@ -1,18 +1,19 @@
 import io
+import os
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
 
 import matplotlib
-matplotlib.use("Agg")  # Bắt buộc để vẽ biểu đồ trên server Linux (Render)
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 import requests
 import yfinance as yf
 from flask import Flask
 
-# --- CẤU HÌNH WEB SERVER CHO RENDER ---
 app = Flask(__name__)
 
 
@@ -22,34 +23,28 @@ def home():
 
 
 def run_web():
-    app.run(host="0.0.0.0", port=10000, debug=False, use_reloader=False)
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 
-# --- CẤU HÌNH THÔNG TIN BOT ---
 TELEGRAM_TOKEN = "8234059775:AAHk8kv9ruTGV_qsGbFXC7SgTxfRwWOO1BI"
 TELEGRAM_CHAT_ID = "5931570040"
 
-# 🛠️ ĐỘ LỆCH GIÁ SO VỚI TRADINGVIEW (cập nhật dầu theo đối chiếu 08:00 07/12/2026)
 GOLD_OFFSET = -29.53
 OIL_WTI_OFFSET = 0.33
 OIL_BRENT_OFFSET = 0.38
 
-# Lịch gửi thông báo giá Vàng: bắt đầu 05:00, cách 2 giờ 1 lần (Thứ 2 - Thứ 6)
 GOLD_HOURS = [5, 7, 9, 11, 13, 15, 17, 19, 21]
-
-# Múi giờ Việt Nam (UTC+7)
 VN_TZ = timezone(timedelta(hours=7))
 DB_PATH = "price_history.db"
 db_lock = Lock()
 
 
 def get_vn_time():
-    """Lấy thời gian chuẩn theo giờ Việt Nam"""
     return datetime.now(VN_TZ)
 
 
 def apply_offset(symbol, raw_price):
-    """Áp dụng độ lệch chuẩn theo từng mã tài sản"""
     val = float(raw_price)
     if symbol == "GC=F":
         return val + GOLD_OFFSET
@@ -60,9 +55,7 @@ def apply_offset(symbol, raw_price):
     return val
 
 
-# --- KHỞI TẠO DATABASE SQLITE ---
 def init_db():
-    """Khởi tạo bảng lưu lịch sử giá"""
     with db_lock:
         try:
             conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -84,7 +77,6 @@ def init_db():
 
 
 def save_price_to_db(symbol, price):
-    """Lưu giá tài sản vào SQLite"""
     with db_lock:
         try:
             conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -101,7 +93,6 @@ def save_price_to_db(symbol, price):
 
 
 def get_db_price_near(symbol, target_dt, max_diff_minutes=75):
-    """Tìm giá thực tế đã lưu trong SQLite gần mốc target_dt nhất"""
     with db_lock:
         try:
             conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -135,33 +126,39 @@ def get_db_price_near(symbol, target_dt, max_diff_minutes=75):
     return best_price, best_dt
 
 
-# --- GỬI TIN NHẮN / ẢNH QUA TELEGRAM ---
-def send_telegram_message(message):
-    """Gửi thông báo văn bản tới Telegram"""
+def send_telegram_message(message, chat_id=None):
+    target_chat = chat_id or TELEGRAM_CHAT_ID
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
+        "chat_id": target_chat,
         "text": message,
         "parse_mode": "Markdown",
     }
     try:
-        response = requests.post(url, json=payload, timeout=10)
-        return response.json()
+        response = requests.post(url, json=payload, timeout=15)
+        res = response.json()
+        if not res.get("ok"):
+            # Fallback gửi plain text nếu Markdown lỗi ký tự
+            payload.pop("parse_mode", None)
+            response = requests.post(url, json=payload, timeout=15)
+            return response.json()
+        return res
     except Exception as e:
         print(f"Lỗi gửi tin nhắn Telegram: {e}")
+        return None
 
 
-def send_telegram_photo(buf, caption):
-    """Gửi ảnh biểu đồ tới Telegram"""
+def send_telegram_photo(buf, caption, chat_id=None):
+    target_chat = chat_id or TELEGRAM_CHAT_ID
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     files = {"photo": ("chart.png", buf, "image/png")}
     data = {
-        "chat_id": TELEGRAM_CHAT_ID,
+        "chat_id": target_chat,
         "caption": caption,
         "parse_mode": "Markdown",
     }
     try:
-        requests.post(url, data=data, files=files, timeout=15)
+        requests.post(url, data=data, files=files, timeout=20)
     except Exception as e:
         print(f"Lỗi gửi ảnh biểu đồ: {e}")
 
@@ -183,7 +180,6 @@ def _normalize_df(df):
 
 
 def fetch_live_price(symbol, df_1h=None):
-    """Lấy giá mới nhất sát thực tế từ fast_info, nến 5m hoặc nến 1h"""
     ticker = yf.Ticker(symbol)
 
     try:
@@ -192,15 +188,15 @@ def fetch_live_price(symbol, df_1h=None):
             val = getattr(fi, attr, None)
             if val is not None and float(val) > 0:
                 return apply_offset(symbol, float(val))
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"fast_info lỗi cho {symbol}: {e}")
 
     try:
         df_5m = _normalize_df(ticker.history(period="2d", interval="5m"))
         if not df_5m.empty:
             return apply_offset(symbol, float(df_5m["Close"].iloc[-1]))
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"history 5m lỗi cho {symbol}: {e}")
 
     if df_1h is not None and not df_1h.empty:
         return apply_offset(symbol, float(df_1h["Close"].iloc[-1]))
@@ -227,11 +223,10 @@ def format_line(val, label):
     return f"{icon} `{sign}{val}%` | {label}\n"
 
 
-# --- HÀM LẤY DỮ LIỆU VÀ TÍNH TOÁN CHO TỪNG TÀI SẢN ---
 def get_single_asset_report(symbol, title):
-    """Lấy giá thực tế, tính 4 mốc biến động và lưu lịch sử"""
     try:
-        df_1h = _normalize_df(yf.download(symbol, period="1mo", interval="1h", progress=False))
+        raw_1h = yf.download(symbol, period="1mo", interval="1h", progress=False)
+        df_1h = _normalize_df(raw_1h)
         current_price = fetch_live_price(symbol, df_1h)
         if current_price is None:
             return f"📌 *{title}*: ⚠️ Không thể lấy dữ liệu lúc này.\n"
@@ -239,7 +234,6 @@ def get_single_asset_report(symbol, title):
         now_vn = get_vn_time()
         today_date = now_vn.date()
 
-        # 1. Biến động 1 giờ qua (chỉ lấy trong phạm vi 75 phút quanh mốc -1h)
         past_1h_db, past_1h_dt = get_db_price_near(
             symbol, now_vn - timedelta(hours=1), max_diff_minutes=75
         )
@@ -262,7 +256,6 @@ def get_single_asset_report(symbol, title):
             pct_1h = 0.0
             time_1h_label = "chưa có dữ liệu 1h gần đây"
 
-        # 2. Biến động TRONG NGÀY (từ mốc 05:00 sáng VN)
         morning_5am_today = datetime(
             today_date.year, today_date.month, today_date.day, 5, 0, 0, tzinfo=VN_TZ
         )
@@ -276,7 +269,6 @@ def get_single_asset_report(symbol, title):
                 open_price_today = apply_offset(symbol, float(df_today_session["Open"].iloc[0]))
                 pct_day = calc_pct_change(current_price, open_price_today)
 
-        # 3. Biến động 1 tuần và 1 tháng trên khung 1h
         def get_past_change(hours_ago):
             if df_1h.empty:
                 return 0.0
@@ -285,16 +277,14 @@ def get_single_asset_report(symbol, title):
             past_price = apply_offset(symbol, float(df_1h["Close"].iloc[idx]))
             return calc_pct_change(current_price, past_price)
 
-        pct_1wk = get_past_change(168)  # 7 ngày * 24h
-        pct_1mo = get_past_change(720)  # 30 ngày * 24h
+        pct_1wk = get_past_change(168)
+        pct_1mo = get_past_change(720)
 
-        # Lưu giá hiện tại vào database lịch sử
         save_price_to_db(symbol, current_price)
 
         icon_title = "🟡" if "VÀNG" in title else "🛢️"
-
         msg = f"{icon_title} *{title}*\n"
-        msg += f"💵 Giá hiện tại: **{current_price:.2f}$**\n"
+        msg += f"💵 Giá hiện tại: *{current_price:.2f}$*\n"
         msg += "───────────────────\n"
         msg += "📊 Thống kê biến động:\n"
         msg += format_line(pct_1h, f"1 giờ qua ({time_1h_label})")
@@ -302,15 +292,13 @@ def get_single_asset_report(symbol, title):
         msg += format_line(pct_1wk, "1 tuần qua")
         msg += format_line(pct_1mo, "1 tháng qua")
         msg += "───────────────────\n"
-
         return msg
 
     except Exception as e:
         print(f"Lỗi lấy dữ liệu {title}: {e}")
-        return f"📌 *{title}*: ⚠️ Không thể lấy dữ liệu lúc này.\n"
+        return f"📌 *{title}*: ⚠️ Lỗi khi lấy dữ liệu ({type(e).__name__}).\n"
 
 
-# Các hàm báo cáo nhóm tài sản
 def get_oil_report():
     wti_msg = get_single_asset_report("CL=F", "DẦU THÔ WTI (USOIL)")
     brent_msg = get_single_asset_report("BZ=F", "DẦU THÔ BRENT (UKOIL)")
@@ -328,7 +316,6 @@ def get_gold_report():
 
 
 def get_all_market_report():
-    """Báo cáo gộp chung cả Dầu và Vàng"""
     wti_msg = get_single_asset_report("CL=F", "DẦU THÔ WTI (USOIL)")
     gold_msg = get_single_asset_report("GC=F", "VÀNG THẾ GIỚI (GOLD)")
     time_str = get_vn_time().strftime("%H:%M - %d/%m/%Y")
@@ -339,9 +326,7 @@ def get_all_market_report():
     )
 
 
-# --- HÀM VẼ BIỂU ĐỒ XU HƯỚNG TỪ DATABASE ---
-def generate_and_send_chart(symbol, title):
-    """Vẽ biểu đồ xu hướng giá từ dữ liệu SQLite đã lưu"""
+def generate_and_send_chart(symbol, title, chat_id=None):
     try:
         with db_lock:
             conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -353,7 +338,9 @@ def generate_and_send_chart(symbol, title):
             conn.close()
 
         if df_db.empty or len(df_db) < 3:
-            send_telegram_message(f"⚠️ Chưa đủ dữ liệu lịch sử để vẽ biểu đồ cho *{title}*.")
+            send_telegram_message(
+                f"⚠️ Chưa đủ dữ liệu lịch sử để vẽ biểu đồ cho *{title}*.", chat_id=chat_id
+            )
             return
 
         df_db = df_db.iloc[::-1].copy()
@@ -379,51 +366,56 @@ def generate_and_send_chart(symbol, title):
         buf.seek(0)
         plt.close()
 
-        send_telegram_photo(buf, f"📈 *Biểu đồ xu hướng thực tế: {title}*")
+        send_telegram_photo(buf, f"📈 *Biểu đồ xu hướng thực tế: {title}*", chat_id=chat_id)
 
     except Exception as e:
         print(f"Lỗi vẽ biểu đồ: {e}")
-        send_telegram_message(f"⚠️ Lỗi khi vẽ biểu đồ {title}.")
+        send_telegram_message(f"⚠️ Lỗi khi vẽ biểu đồ {title}.", chat_id=chat_id)
 
 
-# --- LẮNG NGHE LỆNH TỪ TELEGRAM ---
 def check_telegram_commands():
     last_update_id = 0
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
     while True:
         try:
-            params = {"offset": last_update_id + 1, "timeout": 30}
-            response = requests.get(url, params=params, timeout=35)
+            params = {"offset": last_update_id + 1, "timeout": 20}
+            response = requests.get(url, params=params, timeout=25)
             data = response.json()
 
             if data.get("ok") and data.get("result"):
                 for update in data["result"]:
                     last_update_id = update["update_id"]
                     message = update.get("message") or {}
+                    chat_id = str((message.get("chat") or {}).get("id") or TELEGRAM_CHAT_ID)
                     text = (message.get("text") or "").strip().lower()
 
+                    if not text:
+                        continue
+
                     if text in ["xem", "dau", "dầu"]:
-                        print("Nhận lệnh Dầu. Đang gửi...")
+                        send_telegram_message("⏳ Đang lấy giá Dầu mới nhất...", chat_id=chat_id)
                         report_msg = get_oil_report()
-                        send_telegram_message("⚡ *BẢN TIN DẦU THÔ*\n\n" + report_msg)
+                        send_telegram_message("⚡ *BẢN TIN DẦU THÔ*\n\n" + report_msg, chat_id=chat_id)
 
                     elif text in ["vang", "gold", "vàng", "vàn"]:
-                        print("Nhận lệnh Vàng. Đang gửi...")
+                        send_telegram_message("⏳ Đang lấy giá Vàng mới nhất...", chat_id=chat_id)
                         report_msg = get_gold_report()
-                        send_telegram_message("⚡ *BẢN TIN VÀNG THẾ GIỚI*\n\n" + report_msg)
+                        send_telegram_message(
+                            "⚡ *BẢN TIN VÀNG THẾ GIỚI*\n\n" + report_msg, chat_id=chat_id
+                        )
 
                     elif text in ["chung", "all", "tonghop", "tổng hợp"]:
-                        print("Nhận lệnh Tổng hợp. Đang gửi...")
+                        send_telegram_message(
+                            "⏳ Đang lấy dữ liệu Dầu & Vàng...", chat_id=chat_id
+                        )
                         report_msg = get_all_market_report()
-                        send_telegram_message(report_msg)
+                        send_telegram_message(report_msg, chat_id=chat_id)
 
                     elif text in ["bieudo dau", "biểu đồ dầu", "chart dau"]:
-                        print("Gửi biểu đồ Dầu WTI...")
-                        generate_and_send_chart("CL=F", "DẦU THÔ WTI (USOIL)")
+                        generate_and_send_chart("CL=F", "DẦU THÔ WTI (USOIL)", chat_id=chat_id)
 
                     elif text in ["bieudo vang", "biểu đồ vàng", "chart vang"]:
-                        print("Gửi biểu đồ Vàng...")
-                        generate_and_send_chart("GC=F", "VÀNG THẾ GIỚI (GOLD)")
+                        generate_and_send_chart("GC=F", "VÀNG THẾ GIỚI (GOLD)", chat_id=chat_id)
 
                     elif text in ["/start", "/help", "help", "giúp"]:
                         help_msg = (
@@ -435,14 +427,13 @@ def check_telegram_commands():
                             "• `bieudo vang`: Nhận ảnh biểu đồ xu hướng Vàng\n\n"
                             "⏱️ *Bot gửi Dầu hằng giờ (05:00 - 21:00) và gửi Vàng từ 05:00, cách 2 giờ 1 lần (Thứ 2 - Thứ 6).*"
                         )
-                        send_telegram_message(help_msg)
+                        send_telegram_message(help_msg, chat_id=chat_id)
 
         except Exception as e:
             print(f"Lỗi đọc lệnh Telegram: {e}")
             time.sleep(5)
 
 
-# --- VÒNG LẶP CHẠY BOT ĐỊNH KỲ ---
 def run_bot():
     init_db()
     print("🚀 Bot (CAUTURONG) đang chạy...")
@@ -461,13 +452,12 @@ def run_bot():
     while True:
         try:
             now_vn = get_vn_time()
-            weekday = now_vn.weekday()  # 0-4 (Thứ 2 đến Thứ 6), 5-6 (Cuối tuần)
+            weekday = now_vn.weekday()
             current_hour = now_vn.hour
             current_minute = now_vn.minute
             current_date_str = now_vn.strftime("%Y-%m-%d")
 
             if weekday >= 5:
-                print("Hôm nay là cuối tuần. Bot tạm nghỉ thông báo tự động.")
                 time.sleep(300)
                 continue
 
@@ -476,24 +466,18 @@ def run_bot():
             is_allowed_time = is_after_start and is_before_end
 
             if is_allowed_time and 0 <= current_minute <= 5:
-                # 1. Lịch Dầu: mỗi 1 giờ (05:00 - 21:00)
                 oil_slot = f"{current_date_str}-oil-{current_hour}"
                 if last_oil_slot != oil_slot:
-                    print(f"Đang gửi báo cáo Dầu định kỳ lúc {current_hour}:{current_minute:02d}...")
                     report_msg = get_oil_report()
                     send_telegram_message(report_msg)
                     last_oil_slot = oil_slot
 
-                # 2. Lịch Vàng: bắt đầu 05:00 và cách 2 giờ gửi 1 lần (05:00, 07:00, 09:00...)
                 if current_hour in GOLD_HOURS:
                     gold_slot = f"{current_date_str}-gold-{current_hour}"
                     if last_gold_slot != gold_slot:
-                        print(f"Đang gửi báo cáo Vàng định kỳ 2h lúc {current_hour}:{current_minute:02d}...")
                         gold_msg = "🟡 *BẢN TIN GIÁ VÀNG TỰ ĐỘNG (2H)*\n\n" + get_gold_report()
                         send_telegram_message(gold_msg)
                         last_gold_slot = gold_slot
-            elif not is_allowed_time:
-                print(f"Ngoài giờ thông báo ({current_hour}:{current_minute:02d}). Bot đang nghỉ.")
 
             time.sleep(30)
 
