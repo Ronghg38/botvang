@@ -138,7 +138,6 @@ def send_telegram_message(message, chat_id=None):
         response = requests.post(url, json=payload, timeout=15)
         res = response.json()
         if not res.get("ok"):
-            # Fallback gửi plain text nếu Markdown lỗi ký tự
             payload.pop("parse_mode", None)
             response = requests.post(url, json=payload, timeout=15)
             return response.json()
@@ -225,7 +224,7 @@ def format_line(val, label):
 
 def get_single_asset_report(symbol, title):
     try:
-        raw_1h = yf.download(symbol, period="1mo", interval="1h", progress=False)
+        raw_1h = yf.download(symbol, period="1mo", interval="1h", progress=False, threads=False)
         df_1h = _normalize_df(raw_1h)
         current_price = fetch_live_price(symbol, df_1h)
         if current_price is None:
@@ -376,6 +375,7 @@ def generate_and_send_chart(symbol, title, chat_id=None):
 def check_telegram_commands():
     last_update_id = 0
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    print("🎯 Luồng lắng nghe lệnh Telegram đã khởi động.")
     while True:
         try:
             params = {"offset": last_update_id + 1, "timeout": 20}
@@ -391,6 +391,8 @@ def check_telegram_commands():
 
                     if not text:
                         continue
+
+                    print(f"📥 Nhận lệnh '{text}' từ chat {chat_id}")
 
                     if text in ["xem", "dau", "dầu"]:
                         send_telegram_message("⏳ Đang lấy giá Dầu mới nhất...", chat_id=chat_id)
@@ -468,6 +470,7 @@ def run_bot():
             if is_allowed_time and 0 <= current_minute <= 5:
                 oil_slot = f"{current_date_str}-oil-{current_hour}"
                 if last_oil_slot != oil_slot:
+                    print(f"📤 Gửi bản tin Dầu tự động slot {oil_slot}")
                     report_msg = get_oil_report()
                     send_telegram_message(report_msg)
                     last_oil_slot = oil_slot
@@ -475,11 +478,12 @@ def run_bot():
                 if current_hour in GOLD_HOURS:
                     gold_slot = f"{current_date_str}-gold-{current_hour}"
                     if last_gold_slot != gold_slot:
+                        print(f"📤 Gửi bản tin Vàng tự động slot {gold_slot}")
                         gold_msg = "🟡 *BẢN TIN GIÁ VÀNG TỰ ĐỘNG (2H)*\n\n" + get_gold_report()
                         send_telegram_message(gold_msg)
                         last_gold_slot = gold_slot
 
-            time.sleep(30)
+            time.sleep(20)
 
         except Exception as e:
             print(f"Lỗi vòng lặp báo cáo giá: {e}")
